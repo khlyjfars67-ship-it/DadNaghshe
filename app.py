@@ -12,9 +12,14 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.errors import UniqueViolation
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pathlib import Path
+
+from game import security
+from game.api import create_router
 
 BASE = Path(__file__).resolve().parent
 SQLITE_PATH = Path(os.environ.get("DB_PATH", str(BASE / "dad_naghshe.sqlite3")))
@@ -26,11 +31,13 @@ PBKDF2_ROUNDS = 310_000
 ONLINE_SECONDS = 120
 SERVER_COUNT = 4
 SERVER_DAYS = 30
-CREATOR_USERNAME = os.environ.get("CREATOR_USERNAME", "").strip()
-CREATOR_ADMIN_KEY = os.environ.get("CREATOR_ADMIN_KEY", "")
-app = FastAPI(title="Dad Naghshe API")
-from war_system import router as war_router
-app.include_router(war_router)
+REGISTER_PER_HOUR = int(os.environ.get("REGISTER_PER_HOUR", "10"))
+app = FastAPI(title="Dad Naghshe API", docs_url=None, redoc_url=None, openapi_url=None)
+security.install(app)
+app.add_middleware(GZipMiddleware, minimum_size=2000)
+TICK_SECONDS = max(5, int(os.environ.get("TICK_SECONDS", "600")))
+# The older war_system.py is intentionally NOT loaded: it let clients set their own army size.
+# Its database tables are left untouched.
 
 
 def utc_now() -> str:
@@ -165,10 +172,12 @@ def migrate_legacy_sqlite():
 migrate_legacy_sqlite()
 
 
+creator = None  # created below, after the helper functions exist
+
+
 class AccountInput(BaseModel):
     username: str
     password: str
-    state: Any = None
 
 
 def password_digest(password: str, salt: str) -> str:
@@ -192,9 +201,12 @@ def account_from_token(authorization: str | None):
                              JOIN accounts a ON a.id=s.account_id WHERE s.token_hash=%s""", (token_hash,)).fetchone()
         if not row or row["expires_at"] < time.time():
             con.execute("DELETE FROM sessions WHERE token_hash=%s", (token_hash,))
-            raise HTTPException(401, "نشست شما منقضی شده است؛ دوباره وارد شوید.")
-        con.execute("UPDATE accounts SET last_seen=%s WHERE id=%s", (time.time(), row["id"]))
-        return {"id": row["id"], "username": row["username"], "server_id": int(row["server_id"] or 1)}
+        else:
+            con.execute("UPDATE accounts SET last_seen=%s WHERE id=%s", (time.time(), row["id"]))
+    # Raise outside the transaction so that deleting the expired session is committed.
+    if not row or row["expires_at"] < time.time():
+        raise HTTPException(401, "نشست شما منقضی شده است؛ دوباره وارد شوید.")
+    return {"id": row["id"], "username": row["username"], "server_id": int(row["server_id"] or 1)}
 
 
 def validate_server_id(value: Any) -> int:
@@ -209,6 +221,9 @@ def validate_server_id(value: Any) -> int:
 
 def reset_expired_servers(con):
     now = time.time()
+    rows = con.execute("SELECT id FROM game_servers WHERE next_reset<=%s", (now,)).fetchall()
+    if not rows:
+        return
     rows = con.execute("SELECT id,next_reset,reset_count FROM game_servers ORDER BY id FOR UPDATE").fetchall()
     for row in rows:
         if now >= row["next_reset"]:
@@ -228,43 +243,11 @@ def server_payload(row):
             "reset_count": row["reset_count"]}
 
 
-def read_state(con, account_id: int, server_id: int):
-    row = con.execute("SELECT state_json,updated_at,revision FROM account_saves WHERE account_id=%s AND server_id=%s",
-                      (account_id, server_id)).fetchone()
-    if not row:
-        return {}, None, 0, False
-    try:
-        state = json.loads(row["state_json"])
-    except Exception:
-        state = {}
-    return state, row["updated_at"], row["revision"], True
-
-
-def extract_country(value: Any) -> str:
-    if isinstance(value, dict):
-        for key in ("selectedCountry", "country", "cname", "countryName", "nation", "selected"):
-            candidate = value.get(key)
-            if isinstance(candidate, str) and candidate.strip():
-                return candidate.strip()[:80]
-        for child in value.values():
-            found = extract_country(child)
-            if found != "نامشخص":
-                return found
-    elif isinstance(value, list):
-        for child in value:
-            found = extract_country(child)
-            if found != "نامشخص":
-                return found
-    return "نامشخص"
-
-
 @app.get("/api/health")
 def health():
     with db() as con:
-        reset_expired_servers(con)
-        count = con.execute("SELECT COUNT(*) AS n FROM accounts").fetchone()["n"]
-    return {"ok": True, "accounts": count, "database": "postgresql", "servers": SERVER_COUNT,
-            "legacy_sqlite_found": LEGACY_SQLITE_FOUND, "legacy_sqlite_migrated": LEGACY_SQLITE_MIGRATED}
+        con.execute("SELECT 1")
+    return {"ok": True}
 
 
 @app.get("/api/servers")
@@ -276,88 +259,54 @@ def list_servers():
 
 
 @app.post("/api/account/register")
-def register(data: AccountInput):
+def register(data: AccountInput, request: Request):
+    ip = security.client_ip(request)
+    security.limited("register:" + ip, REGISTER_PER_HOUR, 3600)
     username = data.username.strip()
     if not (3 <= len(username) <= 24) or not all(c.isalnum() or c == "_" for c in username):
         raise HTTPException(400, "نام کاربری باید ۳ تا ۲۴ حرف، عدد یا زیرخط باشد.")
-    if len(data.password) < 8:
-        raise HTTPException(400, "رمز عبور باید حداقل ۸ نویسه باشد.")
+    if not 8 <= len(data.password) <= 128:
+        raise HTTPException(400, "رمز عبور باید ۸ تا ۱۲۸ نویسه باشد.")
     salt = secrets.token_hex(16)
     digest = password_digest(data.password, salt)
-    initial_state = data.state if isinstance(data.state, (dict, list)) else {}
-    encoded = json.dumps(initial_state, ensure_ascii=False, separators=(",", ":"))
-    if len(encoded.encode("utf-8")) > 5_000_000:
-        raise HTTPException(413, "حجم اطلاعات ذخیره‌شده بیش از حد مجاز است.")
     try:
         with db() as con:
             row = con.execute("""INSERT INTO accounts(username,password_hash,password_salt,created_at,last_seen,server_id)
                                  VALUES(%s,%s,%s,%s,%s,1) RETURNING id""",
                               (username, digest, salt, utc_now(), time.time())).fetchone()
-            aid = row["id"]
-            con.execute("INSERT INTO account_saves(account_id,server_id,state_json,updated_at,revision) VALUES(%s,1,%s,%s,1)",
-                        (aid, encoded, utc_now()))
-            token = make_session(con, aid)
-        return {"ok": True, "token": token, "username": username, "state": initial_state, "server_id": 1, "exists": True}
+            token = make_session(con, row["id"])
+        return {"ok": True, "token": token, "username": username, "server_id": 1}
     except UniqueViolation:
         raise HTTPException(409, "این نام کاربری قبلاً ثبت شده است.")
 
 
 @app.post("/api/account/login")
-def login(data: AccountInput):
+def login(data: AccountInput, request: Request):
+    who = data.username.strip().lower()[:64]
+    ip = security.client_ip(request)
+    # Only failures count. The tight limit is per address, so a stranger cannot lock out a player.
+    limits = ((f"login:{ip}:{who}", 8), (f"login-ip:{ip}", 30), (f"login-user:{who}", 100))
+    for key, limit in limits:
+        security.limited(key, limit, 300, record=False)
+    if len(data.password) > 128:
+        raise HTTPException(401, "نام کاربری یا رمز عبور اشتباه است.")
     with db() as con:
         row = con.execute("SELECT id,username,password_hash,password_salt,server_id FROM accounts WHERE LOWER(username)=LOWER(%s)",
                           (data.username.strip(),)).fetchone()
-        if not row or not hmac.compare_digest(password_digest(data.password, row["password_salt"]), row["password_hash"]):
+        # Hash even for unknown names so timing does not reveal which accounts exist.
+        digest = password_digest(data.password, row["password_salt"] if row else "00" * 16)
+        if not row or not hmac.compare_digest(digest, row["password_hash"]):
+            for key, _ in limits:
+                security.record(key)
             raise HTTPException(401, "نام کاربری یا رمز عبور اشتباه است.")
+        con.execute("DELETE FROM sessions WHERE expires_at<%s", (time.time(),))
         token = make_session(con, row["id"])
-        sid = int(row["server_id"] or 1)
-        reset_expired_servers(con)
-        state, updated, revision, exists = read_state(con, row["id"], sid)
-    return {"ok": True, "token": token, "username": row["username"], "state": state,
-            "exists": exists, "updated_at": updated, "revision": revision, "server_id": sid}
+    return {"ok": True, "token": token, "username": row["username"], "server_id": int(row["server_id"] or 1)}
 
 
 @app.get("/api/account/me")
 def me(authorization: str | None = Header(default=None)):
     return {"ok": True, **account_from_token(authorization)}
-
-
-@app.get("/api/account/state")
-def get_state(server_id: int | None = None, authorization: str | None = Header(default=None)):
-    account = account_from_token(authorization)
-    sid = validate_server_id(server_id or account["server_id"])
-    with db() as con:
-        reset_expired_servers(con)
-        state, updated, revision, exists = read_state(con, account["id"], sid)
-    return {"ok": True, "state": state, "exists": exists, "updated_at": updated, "revision": revision, "server_id": sid}
-
-
-@app.put("/api/account/state")
-async def put_state(request: Request, server_id: int | None = None, authorization: str | None = Header(default=None)):
-    account = account_from_token(authorization)
-    sid = validate_server_id(server_id or account["server_id"])
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(400, "داده ارسالی معتبر نیست.")
-    state = body.get("state") if isinstance(body, dict) and "state" in body else body
-    if not isinstance(state, (dict, list)):
-        raise HTTPException(400, "ساختار ذخیره بازی معتبر نیست.")
-    encoded = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-    if len(encoded.encode("utf-8")) > 5_000_000:
-        raise HTTPException(413, "حجم اطلاعات ذخیره‌شده بیش از حد مجاز است.")
-    now = utc_now()
-    with db() as con:
-        reset_expired_servers(con)
-        row = con.execute("SELECT revision FROM account_saves WHERE account_id=%s AND server_id=%s FOR UPDATE",
-                          (account["id"], sid)).fetchone()
-        revision = (row["revision"] + 1) if row else 1
-        con.execute("""INSERT INTO account_saves(account_id,server_id,state_json,updated_at,revision)
-                       VALUES(%s,%s,%s,%s,%s)
-                       ON CONFLICT(account_id,server_id) DO UPDATE SET state_json=EXCLUDED.state_json,
-                       updated_at=EXCLUDED.updated_at,revision=EXCLUDED.revision""",
-                    (account["id"], sid, encoded, now, revision))
-    return {"ok": True, "saved": True, "server_id": sid, "updated_at": now, "revision": revision}
 
 
 @app.post("/api/account/server")
@@ -367,10 +316,8 @@ def choose_account_server(data: dict, authorization: str | None = Header(default
     with db() as con:
         reset_expired_servers(con)
         con.execute("UPDATE accounts SET server_id=%s WHERE id=%s", (sid, account["id"]))
-        state, updated, revision, exists = read_state(con, account["id"], sid)
         row = con.execute("SELECT * FROM game_servers WHERE id=%s", (sid,)).fetchone()
-    return {"ok": True, "server_id": sid, "server": server_payload(row), "state": state,
-            "exists": exists, "updated_at": updated, "revision": revision}
+    return {"ok": True, "server_id": sid, "server": server_payload(row)}
 
 
 @app.post("/api/account/heartbeat")
@@ -390,91 +337,49 @@ def logout(authorization: str | None = Header(default=None)):
     return {"ok": True}
 
 
-def require_creator(key: str | None):
-    if not CREATOR_ADMIN_KEY or not CREATOR_USERNAME:
-        raise HTTPException(503, "تنظیمات امن سازنده در Render کامل نشده است.")
-    if not key or not hmac.compare_digest(key, CREATOR_ADMIN_KEY):
-        raise HTTPException(403, "دسترسی سازنده تأیید نشد.")
+creator = security.Creator(db, account_from_token)
+
+
+class Unlock(BaseModel):
+    key: str
+    code: str = ""
+
+
+@app.post("/api/admin/unlock")
+def admin_unlock(data: Unlock, request: Request, authorization: str | None = Header(default=None)):
+    return {"ok": True, "admin_token": creator.unlock(request, authorization, data.key[:200], data.code.strip()[:8])}
 
 
 @app.get("/api/admin/players")
-def admin_players(server_id: int = 1, x_creator_key: str | None = Header(default=None)):
-    require_creator(x_creator_key)
+def admin_players(server_id: int = 1, authorization: str | None = Header(default=None),
+                  x_admin_token: str | None = Header(default=None)):
+    creator.require(authorization, x_admin_token)
     sid = validate_server_id(server_id)
     now = time.time()
     with db() as con:
         reset_expired_servers(con)
-        rows = con.execute("""SELECT a.username,a.created_at,a.last_seen,s.state_json,s.updated_at
-                              FROM accounts a LEFT JOIN account_saves s
-                              ON s.account_id=a.id AND s.server_id=%s WHERE a.server_id=%s""", (sid, sid)).fetchall()
+        rows = con.execute("SELECT username,last_seen FROM accounts WHERE server_id=%s", (sid,)).fetchall()
         sr = con.execute("SELECT * FROM game_servers WHERE id=%s", (sid,)).fetchone()
     players = []
     for row in rows:
-        try:
-            state = json.loads(row["state_json"]) if row["state_json"] else {}
-        except Exception:
-            state = {}
         seen = float(row["last_seen"] or 0)
-        players.append({"username": row["username"], "country": extract_country(state),
-                        "online": bool(seen and now - seen <= ONLINE_SECONDS),
-                        "last_seen": datetime.fromtimestamp(seen, timezone.utc).isoformat() if seen else None,
-                        "save_updated_at": row["updated_at"]})
+        players.append({"username": row["username"], "online": bool(seen and now - seen <= ONLINE_SECONDS),
+                        "last_seen": datetime.fromtimestamp(seen, timezone.utc).isoformat() if seen else None})
     players.sort(key=lambda p: (not p["online"], p["username"].lower()))
     return {"ok": True, "server": server_payload(sr), "total_players": len(players),
             "online_players": sum(p["online"] for p in players),
             "offline_players": sum(not p["online"] for p in players), "players": players}
 
 
-SERVER_SELECTOR_JS = r"""
-(function(){
- const KEY='dadNaghsheActiveServer_v1'; let active=Number(localStorage.getItem(KEY)||1);
- const tokenKey='dadNaghsheAccountToken_v1'; const faNum=n=>new Intl.NumberFormat('fa-IR').format(n);
- const auth=()=>({'Content-Type':'application/json','Authorization':'Bearer '+(localStorage.getItem(tokenKey)||'')});
- // Route the existing game's state GET/PUT calls to the selected server without changing index.html.
- const originalFetch=window.fetch.bind(window);
- window.fetch=function(input,init){
-   try{let u=new URL(typeof input==='string'?input:input.url,location.href);
-     if(u.pathname==='/api/account/state' && localStorage.getItem(tokenKey)){
-       u.searchParams.set('server_id',String(active)); input=u.toString();
-     }
-   }catch(e){}
-   return originalFetch(input,init);
- };
- function makeUI(){let root=document.getElementById('serverPickerOverlay');if(root)return root;
-   root=document.createElement('div');root.id='serverPickerOverlay';root.style.cssText='position:fixed;inset:0;z-index:100001;background:#050b12ee;display:none;align-items:center;justify-content:center;padding:18px;direction:rtl';
-   root.innerHTML='<div style="width:min(440px,100%);background:#17283a;border:2px solid #e7b94f;border-radius:16px;padding:20px;color:#f4f1e8;font-family:Tahoma;text-align:center"><h2 style="color:#ffdc7b;margin-top:0">انتخاب سرور بازی</h2><p style="color:#c8d4df;font-size:13px;line-height:1.9">هر سرور دنیای جداگانه دارد. هر ۳۰ روز فقط دنیای همان سرور ریست می‌شود؛ حساب کاربری باقی می‌ماند.</p><div id="serverPickerButtons">در حال دریافت...</div><div id="serverPickerMessage" style="font-size:12px;color:#ffd76a;margin-top:8px"></div></div>';
-   document.body.appendChild(root);return root;
- }
- async function selectServer(id,box){const msg=box.querySelector('#serverPickerMessage');msg.textContent='در حال اتصال...';
-   try{const r=await originalFetch('/api/account/server',{method:'POST',headers:auth(),body:JSON.stringify({server_id:id})});const d=await r.json();if(!r.ok)throw Error(d.detail||'اتصال ناموفق بود');
-     active=Number(id);localStorage.setItem(KEY,String(active));
-     if(d.exists&&d.state){localStorage.setItem('dadNaghsheGameSave_v1',JSON.stringify(d.state));if(typeof window.loadGame==='function')window.loadGame();if(typeof window.choose==='function')window.choose(window.selected||'ایران');if(typeof window.update==='function')window.update();if(typeof window.renderCustomMarket==='function')window.renderCustomMarket();if(typeof window.renderUnitTabs==='function')window.renderUnitTabs();}
-     else{localStorage.removeItem('dadNaghsheGameSave_v1');if(typeof window.resetGame==='function')window.resetGame();else location.reload();}
-     box.style.display='none';let status=document.getElementById('accountStatus');if(status)status.textContent='حساب بازیکن | سرور '+faNum(active)+' | ذخیره مستقل فعال ✓';
-   }catch(e){msg.textContent=e.message;}
- }
- async function showPicker(){if(!localStorage.getItem(tokenKey))return;const box=makeUI(),buttons=box.querySelector('#serverPickerButtons'),msg=box.querySelector('#serverPickerMessage');box.style.display='flex';buttons.textContent='در حال دریافت سرورها...';
-   try{const me=await originalFetch('/api/account/me',{headers:auth(),cache:'no-store'});if(!me.ok)throw Error('نشست حساب معتبر نیست؛ دوباره وارد شو');const who=await me.json();active=Number(who.server_id||1);localStorage.setItem(KEY,String(active));
-     const r=await originalFetch('/api/servers',{cache:'no-store'});if(!r.ok)throw Error('دریافت سرورها ناموفق بود');const data=await r.json();buttons.innerHTML='';
-     data.servers.forEach(s=>{const b=document.createElement('button');b.type='button';b.textContent='سرور '+faNum(s.id)+' — '+faNum(s.days_remaining)+' روز تا ریست';b.style.cssText='display:block;width:100%;margin:8px 0;padding:13px;border:1px solid #d6b45e;border-radius:10px;background:'+(Number(s.id)===active?'#745723':'#304b63')+';color:white;font:bold 16px Tahoma;cursor:pointer';b.onclick=()=>selectServer(s.id,box);buttons.appendChild(b)});
-   }catch(e){buttons.textContent='خطا در دریافت سرورها';msg.textContent=e.message;}
- }
- window.openServerPicker=showPicker;
- const oldSubmit=window.accountSubmit;
- if(typeof oldSubmit==='function')window.accountSubmit=async function(mode){await oldSubmit(mode);if(localStorage.getItem(tokenKey))await showPicker();};
- // Existing signed-in players can change servers from this fixed button.
- const switcher=document.createElement('button');switcher.type='button';switcher.textContent='تغییر سرور';switcher.style.cssText='position:fixed;bottom:14px;right:14px;z-index:9999;background:#8b6425;color:#fff;border:1px solid #f0ca6a;border-radius:10px;padding:10px 14px;font:bold 13px Tahoma;box-shadow:0 3px 12px #0008';switcher.onclick=showPicker;document.body.appendChild(switcher);
- setTimeout(showPicker,1200);
-})();
-"""
-
-
 @app.get("/")
 def home():
-    path = BASE / "index.html"
-    if not path.exists():
-        raise HTTPException(404, "index.html پیدا نشد.")
-    html = path.read_text(encoding="utf-8")
-    injection = "<script>" + SERVER_SELECTOR_JS + "</script>"
-    html = html.replace("</body>", injection + "</body>", 1) if "</body>" in html else html + injection
-    return HTMLResponse(html)
+    return FileResponse(BASE / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
+
+game_router = create_router(db, account_from_token, validate_server_id, reset_expired_servers,
+                            creator, server_payload, TICK_SECONDS)
+app.include_router(game_router)
+if os.environ.get("BACKGROUND_TICK", "1") == "1":
+    game_router.start_clock()
