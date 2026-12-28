@@ -29,6 +29,8 @@ SERVER_DAYS = 30
 CREATOR_USERNAME = os.environ.get("CREATOR_USERNAME", "").strip()
 CREATOR_ADMIN_KEY = os.environ.get("CREATOR_ADMIN_KEY", "")
 app = FastAPI(title="Dad Naghshe API")
+from war_system import router as war_router
+app.include_router(war_router)
 
 
 def utc_now() -> str:
