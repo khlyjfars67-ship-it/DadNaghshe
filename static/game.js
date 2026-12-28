@@ -649,7 +649,7 @@ function newsPanel() {
   const block = (title, list) => [el('h3', {}, title), list.length ? [...list].reverse().map(x => el('div', { class: 'box' }, x.text)) : el('p', { class: 'muted' }, 'خبری نیست.')];
   return [block(S.me ? 'رویدادهای کشور من' : 'رویدادها', S.log), block('اخبار جهان', S.news)];
 }
-const TABS = { province: ['استان', provincePanel], country: ['کشور من', countryPanel], diplomacy: ['دیپلماسی', diplomacyPanel], market: ['بازار', marketPanel], news: ['اخبار', newsPanel] };
+const TABS = { province: ['استان', provincePanel], country: ['کشور من', countryPanel], diplomacy: ['دیپلماسی', diplomacyPanel], market: ['بازار', marketPanel], weapons: ['بازار تسلیحات', weaponsPanel], news: ['اخبار', newsPanel] };
 function renderPanel() {
   const badge = S && S.me && S.me.offers.length ? ` (${fa(S.me.offers.length)})` : '';
   $('tabs').replaceChildren(...Object.entries(TABS).map(([k, [label]]) =>
