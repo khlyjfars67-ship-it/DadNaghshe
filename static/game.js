@@ -434,7 +434,94 @@ function creatorPanel() {
       button(`خرید (${fa(CAT.buy[k])} پول)`, () => act('market', { resource: k, side: 'buy', lots: Number(lots.value) }), 'gold'),
       button(`فروش (+${fa(CAT.sell[k])} پول)`, () => act('market', { resource: k, side: 'sell', lots: Number(lots.value) })))))];
 }
-function newsPanel() {
+function newsPanel() { async function equipmentMarketPanel() {
+  const box = el('div', {});
+  box.append(el('h2', {}, 'بازار تسلیحات'));
+  box.append(el('p', { class: 'muted' }, 'در حال دریافت فهرست تجهیزات...'));
+
+  try {
+    const data = await api('/api/market');
+    box.replaceChildren(
+      el('h2', {}, 'بازار تسلیحات'),
+      line('موجودی پول بازار', fa(data.balance))
+    );
+
+    const inventory = Object.fromEntries(
+      data.inventory.map(x => [x.item_code, x.quantity])
+    );
+
+    const groups = {};
+    data.items.forEach(item => {
+      (groups[item.category] ||= []).push(item);
+    });
+
+    for (const [category, items] of Object.entries(groups)) {
+      box.append(el('h3', {}, category));
+
+      for (const item of items) {
+        const amount = el('input', {
+          class: 'num',
+          type: 'number',
+          min: item.quantity_step,
+          step: item.quantity_step,
+          value: item.quantity_step
+        });
+
+        const stock = inventory[item.code] || 0;
+        const price = item.unit_price;
+
+        box.append(
+          el('div', { class: 'box' },
+            el('b', {}, item.name),
+            line('قیمت', fa(price) + ' پول'),
+            line('واحد خرید', item.unit),
+            line('موجودی انبار', fa(stock)),
+            el('div', { class: 'row' },
+              amount,
+              button('خرید', async () => {
+                try {
+                  const n = Number(amount.value);
+                  if (!Number.isInteger(n) || n < item.quantity_step ||
+                      n % item.quantity_step !== 0) {
+                    return toast('تعداد واردشده معتبر نیست');
+                  }
+                  const result = await api('/api/market/buy', {
+                    item_code: item.code,
+                    quantity: n
+                  });
+                  toast('خرید انجام شد؛ هزینه: ' + fa(result.total_price));
+                  renderPanel();
+                } catch (e) { toast(e.message); }
+              }, 'gold'),
+              button('فروش', async () => {
+                try {
+                  const n = Number(amount.value);
+                  if (!Number.isInteger(n) || n < item.quantity_step ||
+                      n % item.quantity_step !== 0) {
+                    return toast('تعداد واردشده معتبر نیست');
+                  }
+                  const result = await api('/api/market/sell', {
+                    item_code: item.code,
+                    quantity: n
+                  });
+                  toast('فروش انجام شد؛ دریافتی: ' + fa(result.total_price));
+                  renderPanel();
+                } catch (e) { toast(e.message); }
+              }, '', stock < item.quantity_step)
+            )
+          )
+        );
+      }
+    }
+  } catch (e) {
+    box.replaceChildren(
+      el('h2', {}, 'بازار تسلیحات'),
+      el('p', { class: 'muted' }, e.message)
+    );
+  }
+
+  return [box];
+}
   const block = (title, list) => [el('h3', {}, title), list.length ? [...list].reverse().map(x => el('div', { class: 'box' }, x.text)) : el('p', { class: 'muted' }, 'خبری نیست.')];
   return [block(S.me ? 'رویدادهای کشور من' : 'رویدادها', S.log), block('اخبار جهان', S.news)];
 }
