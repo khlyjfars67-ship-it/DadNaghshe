@@ -383,3 +383,5 @@ game_router = create_router(db, account_from_token, validate_server_id, reset_ex
 app.include_router(game_router)
 if os.environ.get("BACKGROUND_TICK", "1") == "1":
     game_router.start_clock()
+from game.market import router as market_router
+app.include_router(market_router)
